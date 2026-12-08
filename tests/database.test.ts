@@ -1,0 +1,51 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
+import {PGlite} from "@electric-sql/pglite";
+
+test("production migrations enforce tenant isolation and atomic payments",async()=>{
+ const db=new PGlite();
+ try{
+  await db.exec(`create role anon; create role authenticated; create role service_role;
+  create schema auth; create table auth.users(id uuid primary key,email text,email_confirmed_at timestamptz);
+  create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true),'')::uuid $$;
+  grant usage on schema auth to authenticated;
+  create schema storage; create table storage.buckets(id text,name text,public boolean,file_size_limit integer,allowed_mime_types text[]);
+  create table storage.objects(bucket_id text,name text); alter table storage.objects enable row level security;
+  create function storage.foldername(v text) returns text[] language sql immutable as $$select string_to_array(v,'/')$$;`);
+  for(const path of ["001_core","002_media_and_rate_limits","003_phone","004_reminder_review"])await db.exec(await readFile("supabase/migrations/"+path+".sql","utf8"));
+  const owner=crypto.randomUUID(),outsider=crypto.randomUUID();
+  await db.query("insert into auth.users values ($1,'owner@example.test',now()),($2,'staff@example.test',now())",[owner,outsider]);
+  const login=async (user:string)=>db.query("select set_config('request.jwt.claim.sub',$1,false)",[user]);
+  await db.exec("set role authenticated");
+  await login(owner);
+  const tenant=(await db.query<{id:string}>("select public.create_workspace('Test store') as id")).rows[0].id;
+  const write=(changes:unknown[])=>db.query("select public.write_records($1,$2::jsonb)",[tenant,JSON.stringify(changes)]);
+  const contact=crypto.randomUUID(),inv=crypto.randomUUID(),item=crypto.randomUUID();
+  const issue={id:inv,kind:"invoice",data:{name:"Goods",contact,date:"2026-12-08",due:"2026-12-10",amount:12000,gst:5,supply:"Intrastate",status:"Invoice",hsn:"",cost:null,item,count:1}};
+  await write([{id:contact,kind:"contact",data:{name:"Buyer",type:"Customer",phone:"",email:"",gstin:"",segment:""}},{id:item,kind:"item",data:{name:"Tea",amount:12000,cost:8000,count:2,reorder:1,barcode:"",image:"",published:false}},issue]);
+  assert.equal((await db.query<{serial:string}>("select serial from records where id=$1",[inv])).rows[0].serial,"V2026-00000001");
+  const p={id:crypto.randomUUID(),kind:"payment",data:{name:"Deposit",invoice:inv,amount:10000,date:"2026-12-08",method:"UPI",reference:"ref-100"}};
+  await write([p]);await write([p]);
+  await assert.rejects(write([{...p,id:crypto.randomUUID(),data:{...p.data,reference:"ref-101",amount:2601}}]),/exceeds/);
+  await assert.rejects(write([{...p,id:crypto.randomUUID(),data:{...p.data,reference:"ref-101",amount:2600}},{...issue,id:crypto.randomUUID(),data:{...issue.data,count:2}}]),/stock/);
+  assert.equal((await db.query("select id from records where kind='payment'")).rows.length,1);
+  for(let i=1;i<=5;i++)assert.equal((await db.query<{ok:boolean}>("select public.meter_ai($1,'scan') as ok",[tenant])).rows[0].ok,i<=4);
+  await login(outsider);
+  assert.equal((await db.query("select * from records where tenant=$1",[tenant])).rows.length,0);
+  await assert.rejects(write([p]),/unavailable/);
+  await login(owner);
+  await db.query("select public.add_staff($1,'staff@example.test','Staff')",[tenant]);
+  await login(outsider);
+  assert.deepEqual((await db.query<{kind:string}>("select kind from records order by kind")).rows.map(v=>v.kind),["contact","item"]);
+  await assert.rejects(write([p]),/Manager access required/);
+  await login(owner);
+  const hash="a".repeat(64),call="CA"+"1".repeat(32);
+  await db.query("select public.issue_phone_code($1,$2)",[tenant,hash]);
+  await assert.rejects(db.query("select public.claim_phone_code($1,$2)",[hash,call]),/permission denied/);
+  await db.exec("reset role;set role service_role");
+  assert.equal((await db.query<{ok:boolean}>("select public.claim_phone_code($1,$2) as ok",[hash,call])).rows[0].ok,true);
+  assert.ok((await db.query<{snapshot:object}>("select public.use_phone_code($1) as snapshot",[call])).rows[0].snapshot);
+  assert.equal((await db.query<{snapshot:null}>("select public.use_phone_code($1) as snapshot",[call])).rows[0].snapshot,null);
+ }finally{await db.close();}
+});

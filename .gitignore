@@ -1,8 +1,9 @@
-.venv/
-venv/
 node_modules/
-dist/
-build/
-.DS_Store
-/.cache
-.env
+.next/
+.env*
+!.env.example
+*.tsbuildinfo
+playwright-report/
+test-results/
+
+next-env.d.ts
